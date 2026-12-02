@@ -6,9 +6,10 @@
 
 import { describe, expect, test } from 'bun:test'
 import { OpenAPIHono } from '@hono/zod-openapi'
+import { PyError } from '../clients/py'
 import { toStored } from '../lib/tool'
 import { pingTool } from '../tools/ping/ping'
-import { mountHttp } from './http'
+import { codedPyError, mountHttp } from './http'
 
 const storedPing = toStored(pingTool)
 
@@ -61,5 +62,47 @@ describe('mountHttp', () => {
     const spec = (await res.json()) as { paths: Record<string, unknown>; tags?: unknown[] }
     expect(spec.paths).toHaveProperty('/ping')
     expect(JSON.stringify(spec)).toContain('meta')
+  })
+})
+
+describe('codedPyError (toolkit#10)', () => {
+  test('keeps 504 + code for a coded sidecar error', () => {
+    const e = new PyError('stealth_timeout: Timeout after 45.0 seconds', 504, {
+      detail: { message: 'stealth_timeout: Timeout after 45.0 seconds', code: 'stealth_timeout' },
+    })
+    expect(codedPyError(e)).toEqual({ status: 504, code: 'stealth_timeout' })
+  })
+
+  test('uncoded sidecar errors and plain errors fall through to the 500 path', () => {
+    expect(codedPyError(new PyError('boom', 500, { detail: { message: 'boom' } }))).toBeNull()
+    expect(codedPyError(new PyError('boom', 500, { detail: 'boom' }))).toBeNull()
+    expect(codedPyError(new Error('boom'))).toBeNull()
+  })
+
+  test('a coded non-504 status collapses to 502', () => {
+    const e = new PyError('x', 422, { detail: { message: 'x', code: 'whatever' } })
+    expect(codedPyError(e)).toEqual({ status: 502, code: 'whatever' })
+  })
+
+  test('the HTTP adapter returns the code and 504 to the caller', async () => {
+    const failing = toStored({
+      ...pingTool,
+      execute: async () => {
+        throw new PyError('stealth_timeout: t', 504, {
+          detail: { message: 'stealth_timeout: t', code: 'stealth_timeout' },
+        })
+      },
+    } as typeof pingTool)
+    const app = new OpenAPIHono()
+    mountHttp(app, [failing])
+    const res = await app.request('/ping', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'hi' }),
+    })
+    expect(res.status).toBe(504)
+    expect(await res.json()).toEqual({
+      error: { message: 'stealth_timeout: t', code: 'stealth_timeout' },
+    })
   })
 })

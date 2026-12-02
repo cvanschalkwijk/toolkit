@@ -36,6 +36,14 @@ _DIRECT_UA = (
 
 _DEFAULT_TIMEOUT_S = 60.0
 
+# Stealth solve budget (FlareSolverr `maxTimeout`). 45s, not the 60s direct default
+# (toolkit#10): measured over ~43h of production stealth traffic (3,571 successful solves,
+# 2026-11-30..12-02) p50 13.3s, p90 32.4s, p95 44.0s, p99 60.7s; every one of 1,156
+# failures ran to the timeout. A FlareSolverr replica has only 4 threads, so a challenge
+# that will never solve holds one for the whole budget. 45s sits just above p95 and frees
+# that thread 15s sooner. Override with FLARESOLVERR_MAX_TIMEOUT_S.
+_DEFAULT_STEALTH_TIMEOUT_S = 45.0
+
 
 @dataclass(frozen=True)
 class FetchResult:
@@ -50,6 +58,25 @@ class FetchError(Exception):
     """Raised when a fetch fails in a way the caller should surface."""
 
 
+class StealthTimeout(FetchError):
+    """FlareSolverr ran out its solve budget (challenge never cleared or page never loaded).
+
+    Distinct from other fetch errors so callers can count timeouts per domain and back off a
+    domain whose challenges are not solving, instead of tying up FlareSolverr threads.
+    """
+
+
+def stealth_timeout_s() -> float:
+    raw = (os.environ.get("FLARESOLVERR_MAX_TIMEOUT_S") or "").strip()
+    if not raw:
+        return _DEFAULT_STEALTH_TIMEOUT_S
+    try:
+        val = float(raw)
+    except ValueError:
+        return _DEFAULT_STEALTH_TIMEOUT_S
+    return val if val > 0 else _DEFAULT_STEALTH_TIMEOUT_S
+
+
 def _flaresolverr_url() -> str | None:
     val = (os.environ.get("FLARESOLVERR_URL") or "").strip()
     return val or None
@@ -59,10 +86,11 @@ def fetch_html(
     url: str,
     fetcher: FetcherChoice = "direct",
     *,
-    timeout_s: float = _DEFAULT_TIMEOUT_S,
+    timeout_s: float | None = None,
 ) -> FetchResult:
+    """`timeout_s=None` means the fetcher's default: 60s direct, stealth_timeout_s() stealth."""
     if fetcher == "direct":
-        return _fetch_direct(url, timeout_s)
+        return _fetch_direct(url, _DEFAULT_TIMEOUT_S if timeout_s is None else timeout_s)
     if fetcher == "stealth":
         base = _flaresolverr_url()
         if not base:
@@ -71,7 +99,9 @@ def fetch_html(
                 "(bring up `docker compose --profile stealth up -d` or "
                 "point at an existing instance)"
             )
-        return _fetch_via_flaresolverr(url, base, timeout_s)
+        return _fetch_via_flaresolverr(
+            url, base, stealth_timeout_s() if timeout_s is None else timeout_s
+        )
     raise ValueError(f"unknown fetcher: {fetcher}")
 
 
@@ -115,14 +145,28 @@ def _fetch_via_flaresolverr(url: str, base: str, timeout_s: float) -> FetchResul
             # while.
             timeout=timeout_s + 10,
         )
+    except requests.Timeout as e:
+        raise StealthTimeout(
+            f"stealth_timeout: no flaresolverr response within {timeout_s + 10:.0f}s for {url}"
+        ) from e
     except requests.RequestException as e:
         raise FetchError(f"flaresolverr POST failed: {e}") from e
+
+    # FlareSolverr reports a solve timeout as HTTP 500 with JSON
+    # {"status": "error", "message": "Error: Error solving the challenge. Timeout after 45.0 seconds."}
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    message = str((data or {}).get("message", "")) if isinstance(data, dict) else ""
+    if _is_solve_timeout(message):
+        raise StealthTimeout(f"stealth_timeout: {message} ({url})")
     if not resp.ok:
         raise FetchError(
             f"flaresolverr returned {resp.status_code}: {resp.text[:400]}"
         )
-
-    data = resp.json()
+    if not isinstance(data, dict):
+        raise FetchError(f"flaresolverr returned non-JSON body: {resp.text[:400]}")
     if data.get("status") != "ok":
         # FlareSolverr puts the reason in `message` when status != ok
         # (e.g. "Challenge detected but solver is not enabled").
@@ -145,3 +189,7 @@ def _fetch_via_flaresolverr(url: str, base: str, timeout_s: float) -> FetchResul
         content_type=content_type,
         fetcher_used="stealth",
     )
+
+
+def _is_solve_timeout(message: str) -> bool:
+    return "Timeout after" in message

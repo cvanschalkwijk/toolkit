@@ -48,6 +48,10 @@ def map_exception(e: Exception) -> HTTPException:
 
     name = type(e).__name__
 
+    # 1b. Stealth solve timeout: 504 with a stable code callers can key on (toolkit#10).
+    if name == "StealthTimeout":
+        return http_err(504, str(e), code="stealth_timeout")
+
     # 2. Convert category (markitdown / docling).
     if name == "UnsupportedFormatException":
         return http_err(415, f"unsupported input format: {e}")

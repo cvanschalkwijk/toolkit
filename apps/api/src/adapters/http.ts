@@ -6,6 +6,7 @@
 
 import type { OpenAPIHono } from '@hono/zod-openapi'
 import { createRoute, z } from '@hono/zod-openapi'
+import { PyError } from '../clients/py'
 import type { StoredTool } from '../lib/tool'
 
 const errorSchema = z
@@ -79,9 +80,21 @@ export function mountHttp(app: OpenAPIHono, tools: StoredTool[]): void {
           }
           const msg = e instanceof Error ? e.message : 'unknown error'
           console.error(`tool "${tool.name}" failed:`, e)
+          // A sidecar error that carries a stable `code` (e.g. 'stealth_timeout', toolkit#10)
+          // keeps its status and code so callers can act on it. Everything else stays 500.
+          const coded = codedPyError(e)
+          if (coded) return c.json({ error: { message: msg, code: coded.code } }, coded.status)
           return c.json({ error: { message: msg } }, 500)
         }
       }) as never,
     )
   }
+}
+
+/** `{status, code}` for a PyError whose sidecar detail has a string `code`; else null. */
+export function codedPyError(e: unknown): { status: 502 | 504; code: string } | null {
+  if (!(e instanceof PyError)) return null
+  const d = (e.detail as { detail?: { code?: unknown } } | undefined)?.detail
+  if (!d || typeof d.code !== 'string') return null
+  return { status: e.status === 504 ? 504 : 502, code: d.code }
 }
